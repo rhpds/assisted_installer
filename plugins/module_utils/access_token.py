@@ -58,7 +58,44 @@ _RETRY_SAFE = Retry(
 )
 
 
-def _get_session(retry_non_idempotent=True):
+# requests (and urllib3 underneath it) treat a missing timeout as "wait
+# forever", not as "use a sane default". That is how a single stalled call
+# turns into a job that produces no output and no error for hours: Ansible
+# cannot interrupt a module that is blocked in a socket read, so nothing
+# upstream of the JT-level timeout can rescue it. A connection that
+# completes the TCP handshake and then never sends a response byte (half-open
+# connection after an LB/NAT idle timeout, blackholed egress, a wedged
+# endpoint) hangs indefinitely.
+#
+# requests.Session has no attribute for a session-wide default, so this
+# subclass injects one at the single choke point every request passes
+# through. Only requests with no explicit timeout are touched.
+#
+# (connect, read) in seconds: 10 to establish the connection, 30 for the
+# server to deliver a response. A stalled request now fails as
+# requests.exceptions.Timeout - a RequestException subclass, so the callers'
+# existing error handling reports it cleanly - instead of hanging.
+DEFAULT_HTTP_TIMEOUT = (10, 30)
+
+
+class _DefaultTimeoutSession(requests.Session):
+    """requests.Session that applies DEFAULT_HTTP_TIMEOUT to every request.
+
+    An explicit ``timeout=`` supplied by the caller is left untouched, so
+    individual call sites can still raise (or lower) it for slow endpoints.
+    """
+
+    def __init__(self, default_timeout=DEFAULT_HTTP_TIMEOUT):
+        self._default_timeout = default_timeout
+        super().__init__()
+
+    def request(self, method, url, *args, **kwargs):
+        if kwargs.get("timeout") is None:
+            kwargs["timeout"] = self._default_timeout
+        return super().request(method, url, *args, **kwargs)
+
+
+def _get_session(retry_non_idempotent=True, timeout=DEFAULT_HTTP_TIMEOUT):
     """Build a requests.Session with retry/backoff for transient HTTP errors.
 
     Shared by every module in this collection so that both the SSO token
@@ -68,8 +105,11 @@ def _get_session(retry_non_idempotent=True):
     method (POST/PATCH) after a transient status error risks double-applying
     the operation server-side (e.g. POST /clusters). GET/HEAD/PUT/DELETE/
     OPTIONS/TRACE are always retried on a transient status either way.
+
+    Every request made through the returned session is bounded by `timeout`
+    (connect, read) unless the call site passes its own.
     """
-    session = requests.Session()
+    session = _DefaultTimeoutSession(timeout)
     retry = _RETRY if retry_non_idempotent else _RETRY_SAFE
     session.mount("https://", HTTPAdapter(max_retries=retry))
     return session
