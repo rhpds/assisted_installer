@@ -93,3 +93,127 @@ class TestRetryConfiguration:
         assert "POST" in access_token._RETRY.allowed_methods
         for status in (429, 500, 502, 503, 504):
             assert status in access_token._RETRY.status_forcelist
+
+    def test_retry_still_covers_get_and_patch_used_by_polling_modules(self):
+        # access_token._get_session() is shared by every module in this
+        # collection, including ones that poll with GET and update hosts
+        # with PATCH (wait_for_hosts.py, install_cluster.py). Explicitly
+        # setting allowed_methods={"POST"} (instead of extending the
+        # default allowlist) would silently drop GET/PATCH from the
+        # retryable set - this must not regress.
+        for method in ("GET", "POST", "PATCH"):
+            assert access_token._RETRY._is_method_retryable(method), (
+                f"{method} must be retryable on the shared session"
+            )
+
+    def test_retry_does_not_raise_on_exhausted_status_retries(self):
+        # With the default raise_on_status=True, urllib3 raises MaxRetryError
+        # (which requests turns into RetryError) once retries on a
+        # status_forcelist code are exhausted, so safe_json() never runs
+        # during a sustained outage. raise_on_status=False must be set so
+        # the final response is returned instead and safe_json()/the
+        # http_status guard can report it as a clean module failure.
+        assert access_token._RETRY.raise_on_status is False
+
+    def test_retry_safe_also_does_not_raise_on_exhausted_status_retries(self):
+        assert access_token._RETRY_SAFE.raise_on_status is False
+
+    def test_retry_safe_excludes_post_and_patch(self):
+        # _RETRY_SAFE is used for non-idempotent calls (e.g. POST /clusters)
+        # where retrying after a transient 5xx risks double-applying the
+        # operation server-side. POST/PATCH must not be status-retried.
+        for method in ("POST", "PATCH"):
+            assert not access_token._RETRY_SAFE._is_method_retryable(method), (
+                f"{method} must not be status-retried on the non-idempotent-safe session"
+            )
+
+    def test_retry_safe_still_covers_get_and_other_idempotent_methods(self):
+        for method in ("GET", "HEAD", "PUT", "DELETE", "OPTIONS", "TRACE"):
+            assert access_token._RETRY_SAFE._is_method_retryable(method), (
+                f"{method} must still be retryable on the non-idempotent-safe session"
+            )
+
+    def test_get_session_defaults_to_the_standard_retry(self):
+        session = access_token._get_session()
+        adapter = session.get_adapter("https://example.com")
+        assert adapter.max_retries is access_token._RETRY
+
+    def test_get_session_with_retry_non_idempotent_false_uses_the_safe_retry(self):
+        session = access_token._get_session(retry_non_idempotent=False)
+        adapter = session.get_adapter("https://example.com")
+        assert adapter.max_retries is access_token._RETRY_SAFE
+
+
+class TestDefaultHTTPTimeout:
+    """Every request the collection makes must be time-bounded.
+
+    requests treats an omitted timeout as "wait forever", which is how a
+    single stalled connection turns into an Ansible task that emits nothing
+    for hours (see wait_for_hosts / RHDP job 106242).
+    """
+
+    def test_default_timeout_is_a_connect_read_pair(self):
+        assert len(access_token.DEFAULT_HTTP_TIMEOUT) == 2
+        connect, read = access_token.DEFAULT_HTTP_TIMEOUT
+        assert 0 < connect <= read
+
+    def test_get_session_returns_a_default_timeout_session(self):
+        session = access_token._get_session()
+        assert isinstance(session, access_token._DefaultTimeoutSession)
+
+    def test_default_timeout_is_applied_to_get(self, monkeypatch):
+        seen = {}
+
+        def fake_request(self, method, url, **kwargs):
+            seen.update(kwargs)
+            seen["method"] = method
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session()
+        session.get("https://api.openshift.com/api/assisted-install/v2/clusters/c1")
+
+        assert seen["timeout"] == access_token.DEFAULT_HTTP_TIMEOUT
+        assert seen["method"] == "GET"
+
+    def test_default_timeout_is_applied_to_post_and_patch(self, monkeypatch):
+        seen = []
+
+        def fake_request(self, method, url, **kwargs):
+            seen.append((method, kwargs.get("timeout")))
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session()
+        session.post("https://sso.redhat.com/token")
+        session.patch("https://api.openshift.com/api/assisted-install/v2/infra-envs/e/hosts/h")
+
+        assert [m for m, _ in seen] == ["POST", "PATCH"]
+        assert all(t == access_token.DEFAULT_HTTP_TIMEOUT for _, t in seen)
+
+    def test_explicit_timeout_is_not_overridden(self, monkeypatch):
+        seen = {}
+
+        def fake_request(self, method, url, **kwargs):
+            seen.update(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session()
+        session.get("https://api.openshift.com/slow-endpoint", timeout=120)
+
+        assert seen["timeout"] == 120
+
+    def test_session_timeout_can_be_overridden_per_session(self, monkeypatch):
+        seen = {}
+
+        def fake_request(self, method, url, **kwargs):
+            seen.update(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session(timeout=(5, 15))
+        session.get("https://api.openshift.com/api/assisted-install/v2/clusters/c1")
+
+        assert seen["timeout"] == (5, 15)
+
