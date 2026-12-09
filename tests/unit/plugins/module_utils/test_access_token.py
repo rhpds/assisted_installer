@@ -142,3 +142,78 @@ class TestRetryConfiguration:
         session = access_token._get_session(retry_non_idempotent=False)
         adapter = session.get_adapter("https://example.com")
         assert adapter.max_retries is access_token._RETRY_SAFE
+
+
+class TestDefaultHTTPTimeout:
+    """Every request the collection makes must be time-bounded.
+
+    requests treats an omitted timeout as "wait forever", which is how a
+    single stalled connection turns into an Ansible task that emits nothing
+    for hours (see wait_for_hosts / RHDP job 106242).
+    """
+
+    def test_default_timeout_is_a_connect_read_pair(self):
+        assert len(access_token.DEFAULT_HTTP_TIMEOUT) == 2
+        connect, read = access_token.DEFAULT_HTTP_TIMEOUT
+        assert 0 < connect <= read
+
+    def test_get_session_returns_a_default_timeout_session(self):
+        session = access_token._get_session()
+        assert isinstance(session, access_token._DefaultTimeoutSession)
+
+    def test_default_timeout_is_applied_to_get(self, monkeypatch):
+        seen = {}
+
+        def fake_request(self, method, url, **kwargs):
+            seen.update(kwargs)
+            seen["method"] = method
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session()
+        session.get("https://api.openshift.com/api/assisted-install/v2/clusters/c1")
+
+        assert seen["timeout"] == access_token.DEFAULT_HTTP_TIMEOUT
+        assert seen["method"] == "GET"
+
+    def test_default_timeout_is_applied_to_post_and_patch(self, monkeypatch):
+        seen = []
+
+        def fake_request(self, method, url, **kwargs):
+            seen.append((method, kwargs.get("timeout")))
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session()
+        session.post("https://sso.redhat.com/token")
+        session.patch("https://api.openshift.com/api/assisted-install/v2/infra-envs/e/hosts/h")
+
+        assert [m for m, _ in seen] == ["POST", "PATCH"]
+        assert all(t == access_token.DEFAULT_HTTP_TIMEOUT for _, t in seen)
+
+    def test_explicit_timeout_is_not_overridden(self, monkeypatch):
+        seen = {}
+
+        def fake_request(self, method, url, **kwargs):
+            seen.update(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session()
+        session.get("https://api.openshift.com/slow-endpoint", timeout=120)
+
+        assert seen["timeout"] == 120
+
+    def test_session_timeout_can_be_overridden_per_session(self, monkeypatch):
+        seen = {}
+
+        def fake_request(self, method, url, **kwargs):
+            seen.update(kwargs)
+            return MagicMock()
+
+        monkeypatch.setattr(access_token.requests.Session, "request", fake_request)
+        session = access_token._get_session(timeout=(5, 15))
+        session.get("https://api.openshift.com/api/assisted-install/v2/clusters/c1")
+
+        assert seen["timeout"] == (5, 15)
+

@@ -125,6 +125,12 @@ def run_module():
     cluster_ready = False
     data = {}
     max_retries = module.params['wait_timeout'] / module.params['delay']
+    # Bound the loop by wall-clock time as well as by poll count. Counting
+    # polls alone is not a real deadline: one poll can take minutes when the
+    # shared session burns through its retries (each read timeout, plus
+    # exponential backoff), so wait_timeout/delay iterations can still add up
+    # to hours while "honoring" wait_timeout on paper.
+    deadline = time.monotonic() + module.params['wait_timeout']
     # Connection-level failures (DNS, reset, timeout) still raise after the
     # shared session's retries are exhausted, regardless of
     # raise_on_status - requests surfaces those as RequestException
@@ -132,7 +138,9 @@ def run_module():
     # here so a sustained outage/network issue produces a clean module
     # failure instead of an unhandled traceback.
     try:
-        while retries < max_retries and cluster_ready is False:
+        while (retries < max_retries
+               and time.monotonic() < deadline
+               and cluster_ready is False):
             # if the user is working with this module in only check mode we do not
             # want to make any changes to the environment, just return the current
             # state with no modifications

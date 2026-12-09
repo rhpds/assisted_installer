@@ -242,3 +242,41 @@ class TestWaitForHosts:
 
         assert module.fail_json_calls
         assert "boom" in module.fail_json_calls[0]["msg"]
+    def test_stops_polling_when_wall_clock_deadline_passes(self, monkeypatch):
+        # Poll count alone is not a deadline. When a poll is slow (the shared
+        # session burning through connection retries with backoff), a loop
+        # budget of wait_timeout/delay iterations can still span hours while
+        # nominally "honoring" wait_timeout - which is how job 106242 ran for
+        # four hours. The loop must also stop on elapsed wall-clock time.
+        clock = {"now": 0.0}
+        monkeypatch.setattr(wait_for_hosts.time, "monotonic", lambda: clock["now"])
+
+        def fake_sleep(seconds):
+            # delay + 20s of simulated HTTP work per poll
+            clock["now"] += seconds + 20
+
+        monkeypatch.setattr(wait_for_hosts.time, "sleep", fake_sleep, raising=False)
+
+        not_ready = _mock_response(
+            200,
+            json_value={
+                "status": "adding-hosts",
+                "hosts": [{"id": "h1", "status": "discovering", "requested_hostname": "h1"}],
+            },
+        )
+        # wait_timeout=100 with delay=10 allows 10 polls by count; at ~30s of
+        # wall clock per poll the deadline lands after 4.
+        module, session, _sleep = _run(
+            monkeypatch,
+            {"wait_timeout": 100, "delay": 10},
+            [not_ready] * 8,
+            mock_sleep=False,
+        )
+
+        with pytest.raises(SystemExit):
+            wait_for_hosts.run_module()
+
+        assert session.get.call_count == 4, session.get.call_count
+        assert not module.exit_json_calls, "a timeout must not be reported as success"
+        assert "Timed out" in module.fail_json_calls[0]["msg"]
+
